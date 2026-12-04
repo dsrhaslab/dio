@@ -172,8 +172,26 @@ int apply(struct config *cfg, const char *name, const char *text) {
     if (strcmp(name, "tracer.show_stats") == 0) {
         return boolean(name, text, &cfg->show_stats);
     }
+    if (strcmp(name, "tracer.profile") == 0) {
+        return boolean(name, text, &cfg->profile);
+    }
+    if (strcmp(name, "tracer.profile_rate") == 0) {
+        if (number(name, text, MAX_PROFILE_RATE, &cfg->profile_rate) != 0) {
+            return -1;
+        }
+        return cfg->profile_rate > 0 ? 0 : fail(name, "intervalo de amostragem deve ser positivo");
+    }
     if (strcmp(name, "tracer.duration") == 0) {
         return number(name, text, UINT_MAX, &cfg->duration);
+    }
+    if (strcmp(name, "tracer.workers") == 0) {
+        return number(name, text, MAX_WORKERS, &cfg->workers);
+    }
+    if (strcmp(name, "tracer.queue_size") == 0) {
+        if (number(name, text, MAX_QUEUE_SIZE, &cfg->queue_size) != 0) {
+            return -1;
+        }
+        return cfg->queue_size > 0 ? 0 : fail(name, "a fila precisa de pelo menos um lugar");
     }
     if (strcmp(name, "tracer.session_name") == 0) {
         if (strlen(text) >= sizeof(cfg->session_name)) {
@@ -317,6 +335,10 @@ void usage(const char *program) {
          "  --discard-errors true|false    default: false\n"
          "  --discard-directories true|false  default: false\n"
          "  --show-stats true|false        contadores no stderr (default: false)\n"
+         "  --profile true|false          tempos do userspace no stderr (default: false)\n"
+         "  --profile-rate N              medir em média 1 em N registos, 1 a 65536 (default: 256)\n"
+         "  --workers N                   0 a 64; zero usa modo síncrono (default: 2)\n"
+         "  --queue-size N                1 a 65536 registos (default: 1024)\n"
          "  --output FICHEIRO              JSON; substitui o ficheiro; '-' usa stdout\n"
          "  --session-name NOME           nome da sessão no JSON\n"
          "  --help                         mostra esta ajuda\n"
@@ -333,6 +355,10 @@ int config_read(struct config *cfg, int argc, char **argv) {
         {"discard-errors", required_argument, NULL, 'E'},
         {"discard-directories", required_argument, NULL, 'D'},
         {"show-stats", required_argument, NULL, 'S'},
+        {"profile", required_argument, NULL, 'P'},
+        {"profile-rate", required_argument, NULL, 'R'},
+        {"workers", required_argument, NULL, 'w'},
+        {"queue-size", required_argument, NULL, 'q'},
         {"output", required_argument, NULL, 'o'},
         {"session-name", required_argument, NULL, 's'},
         {"help", no_argument, NULL, 'h'},
@@ -340,6 +366,9 @@ int config_read(struct config *cfg, int argc, char **argv) {
     };
 
     memset(cfg, 0, sizeof(*cfg));
+    cfg->profile_rate = 256;
+    cfg->workers = 2;
+    cfg->queue_size = 1024;
     cfg->open = cfg->creat = true;
     cfg->openat = cfg->read = cfg->write = cfg->close = cfg->pread64 = cfg->pwrite64 = true;
     cfg->readv = cfg->writev = cfg->fsync = cfg->fdatasync = cfg->lseek = true;
@@ -379,6 +408,10 @@ int config_read(struct config *cfg, int argc, char **argv) {
             case 'E': name = "tracer.discard_errors"; break;
             case 'D': name = "tracer.discard_directories"; break;
             case 'S': name = "tracer.show_stats"; break;
+            case 'P': name = "tracer.profile"; break;
+            case 'R': name = "tracer.profile_rate"; break;
+            case 'w': name = "tracer.workers"; break;
+            case 'q': name = "tracer.queue_size"; break;
             case 'o': name = "output.file_writer.filename"; break;
             case 's': name = "tracer.session_name"; break;
             default: break;

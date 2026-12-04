@@ -9,7 +9,7 @@ struct dio_bpf;
 
 struct dio_user_stats {
     uint64_t received;
-    uint64_t written;
+    uint64_t written; // aceite pelo stdio; confirmar também output_ok no fecho
     uint64_t stale;
     uint64_t rejected;
     uint64_t failed;

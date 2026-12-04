@@ -5,6 +5,9 @@
 #include <stdint.h>
 
 #define MAX_TARGETS 256
+#define MAX_WORKERS 64
+#define MAX_QUEUE_SIZE 65536
+#define MAX_PROFILE_RATE 65536
 
 struct config {
     uint32_t pids[MAX_TARGETS];
@@ -25,9 +28,13 @@ struct config {
     bool fdatasync;
     bool lseek;
     bool show_stats;
+    bool profile;
+    unsigned profile_rate;
     bool discard_errors;
     bool discard_directories;
     unsigned duration;
+    unsigned workers;
+    unsigned queue_size;
     char output[4096];
     char session_name[128];
 };

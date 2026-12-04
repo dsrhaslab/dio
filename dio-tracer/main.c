@@ -115,6 +115,7 @@ int main(int argc, char **argv) {
     bool attached = false;
     bool capturing = false;
     bool drained = true;
+    uint64_t consumer_cpu_start = 0;
     int cpus = 0;
     int rc = 1;
 
@@ -141,7 +142,8 @@ int main(int argc, char **argv) {
     }
     writer_open = true;
 
-    if (dio_consumer_open(&consumer, bpf_map__fd(skel->maps.events), &paths, &writer, &stats) != 0) {
+    if (dio_consumer_open_profile(&consumer, bpf_map__fd(skel->maps.events), &paths, &writer, &stats,
+                          cfg.workers, cfg.queue_size, cfg.profile ? cfg.profile_rate : 0) != 0) {
         perror("ring buffer");
         goto cleanup;
     }
@@ -155,12 +157,25 @@ int main(int argc, char **argv) {
         perror("relogio");
         goto cleanup;
     }
+    if (cfg.profile) {
+        consumer_cpu_start = dio_profile_cpu();
+    }
     dio_loader_accept(skel, true);
     capturing = true;
     fprintf(stderr, "DIO ready: %u PIDs, %u TIDs\n", cfg.nr_pids, cfg.nr_tids);
 
     rc = 0;
-    while (!stopping && targets_alive(&cfg)) {
+    uint32_t target_sample_state = 821;
+    while (!stopping) {
+        bool sampled = cfg.profile && dio_profile_select(&target_sample_state, cfg.profile_rate);
+        uint64_t before_check = sampled ? dio_profile_now() : 0;
+        bool alive = targets_alive(&cfg);
+        if (sampled) {
+            dio_profile_add(&consumer.profile, DIO_P_TARGET_CHECK, dio_profile_now() - before_check);
+        }
+        if (!alive) {
+            break;
+        }
         result = dio_consumer_poll(&consumer, 100);
         if (result < 0 && result != -EINTR) {
             fprintf(stderr, "ring poll: %s\n", strerror(-result));
@@ -189,18 +204,27 @@ cleanup:
     }
 
     if (consumer.ring != NULL) {
-        if (writer.output_failed) {
-            drained = false;
-        }
-        else if (dio_consumer_drain(&consumer) < 0) {
+        if (dio_consumer_drain(&consumer) < 0) {
             drained = false;
             rc = 1;
         }
     }
 
+    // os workers acabam antes de fechar o JSON e somar os contadores
+    if (dio_consumer_finish(&consumer) < 0) {
+        drained = false;
+        rc = 1;
+    }
+
+    uint64_t close_start = cfg.profile && capturing ? dio_profile_now() : 0;
     if (writer_open && dio_writer_close(&writer) != 0) {
         perror("fechar output");
         rc = 1;
+    }
+
+    if (cfg.profile && capturing) {
+        dio_profile_add(&consumer.profile, DIO_P_OUTPUT_CLOSE, dio_profile_now() - close_start);
+        dio_consumer_print_profile(&consumer, dio_profile_cpu() - consumer_cpu_start);
     }
 
     if (cfg.show_stats && capturing && dio_stats_print(skel, &stats, cpus, drained, writer.output_failed) != 0) {

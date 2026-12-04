@@ -2,6 +2,7 @@
 #include "writer.h"
 #include "decoder.h"
 #include "filepaths.h"
+#include "profile.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -145,15 +146,22 @@ int dio_writer_open(struct dio_writer *writer, const char *filename, const char 
         snprintf(writer->session_name, sizeof(writer->session_name), "dio-%" PRIu64 "-%ld", time_ns(realtime), (long)getpid());
     }
 
+    int error = pthread_mutex_init(&writer->output_mutex, NULL);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+
     writer->first = true;
     writer->output = filename == NULL ? stdout : fopen(filename, "w");
     if (writer->output == NULL || fputc('[', writer->output) == EOF || fflush(writer->output) != 0) {
-        int error = errno != 0 ? errno : EIO;
+        error = errno != 0 ? errno : EIO;
         if (writer->output != NULL && writer->output != stdout) {
             fclose(writer->output);
         }
 
         writer->output = NULL;
+        pthread_mutex_destroy(&writer->output_mutex);
         errno = error;
         return -1;
     }
@@ -161,21 +169,24 @@ int dio_writer_open(struct dio_writer *writer, const char *filename, const char 
     return 0;
 }
 
-int write_document(struct dio_writer *writer, yyjson_mut_doc *doc) {
-    size_t size;
-
-    // yyjson troca bytes UTF-8 inválidos pelo carácter de substituição
-    yyjson_write_flag flags = YYJSON_WRITE_ESCAPE_UNICODE | YYJSON_WRITE_ALLOW_INVALID_UNICODE;
-    char *json = yyjson_mut_write(doc, flags, &size);
-    if (json == NULL) {
-        return -ENOMEM;
+static int write_json(struct dio_writer *writer, const char *json, size_t size, struct dio_profile *p) {
+    uint64_t before_lock = p ? dio_profile_now() : 0;
+    int error = pthread_mutex_lock(&writer->output_mutex);
+    uint64_t acquired = p ? dio_profile_now() : 0;
+    if (error != 0) {
+        if (p) {
+            dio_profile_add(p, DIO_P_OUTPUT_LOCK, acquired - before_lock);
+        }
+        return -error;
     }
 
     int result = 0;
-
     // a vírgula fica antes do próximo objeto, para não sobrar uma no fim
-    if ((!writer->first && fputs(",\n", writer->output) == EOF) ||
-        fwrite(json, 1, size, writer->output) != size || fflush(writer->output) != 0) {
+    if (writer->output_failed) {
+        result = -EIO;
+    }
+    else if ((!writer->first && fputs(",\n", writer->output) == EOF) ||
+               fwrite(json, 1, size, writer->output) != size) {
         writer->output_failed = true;
         result = -EIO;
     }
@@ -183,7 +194,42 @@ int write_document(struct dio_writer *writer, yyjson_mut_doc *doc) {
         writer->first = false;
     }
 
-    free(json);
+    uint64_t written = p ? dio_profile_now() : 0;
+    pthread_mutex_unlock(&writer->output_mutex);
+    if (p) {
+        dio_profile_add(p, DIO_P_OUTPUT_LOCK, acquired - before_lock);
+        dio_profile_add(p, DIO_P_OUTPUT_WRITE, written - acquired);
+    }
+    return result;
+}
+
+static int finish_document(struct dio_writer *writer, yyjson_mut_doc *doc, int result,
+                           struct dio_profile *p, uint64_t build_start) {
+    if (p) {
+        dio_profile_add(p, DIO_P_JSON_BUILD, dio_profile_now() - build_start);
+    }
+
+    char *json = NULL;
+    if (result == 0) {
+        size_t size;
+        // yyjson troca bytes UTF-8 inválidos pelo carácter de substituição
+        yyjson_write_flag flags = YYJSON_WRITE_ESCAPE_UNICODE | YYJSON_WRITE_ALLOW_INVALID_UNICODE;
+        uint64_t start = p ? dio_profile_now() : 0;
+        json = yyjson_mut_write(doc, flags, &size);
+        if (p) {
+            dio_profile_add(p, DIO_P_JSON_SERIALIZE, dio_profile_now() - start);
+        }
+        result = json ? write_json(writer, json, size, p) : -ENOMEM;
+    }
+
+    if (doc) {
+        uint64_t start = p ? dio_profile_now() : 0;
+        free(json);
+        yyjson_mut_doc_free(doc);
+        if (p) {
+            dio_profile_add(p, DIO_P_JSON_FREE, dio_profile_now() - start);
+        }
+    }
     return result;
 }
 
@@ -263,19 +309,19 @@ int add_context(struct dio_writer *writer, yyjson_mut_doc *doc, yyjson_mut_val *
 }
 
 static int write_path(struct dio_writer *writer, const struct dio_path_event *event,
-                      const struct dio_resolved_path *path) {
+                      const struct dio_resolved_path *path, struct dio_profile *p) {
+    uint64_t start = p ? dio_profile_now() : 0;
     char tag[64];
     file_tag(tag, sizeof(tag), event->dev, event->ino, event->first_ns);
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (doc == NULL) {
-        return -ENOMEM;
+        return finish_document(writer, doc, -ENOMEM, p, start);
     }
 
     yyjson_mut_val *object = yyjson_mut_obj(doc);
     if (object == NULL) {
-        yyjson_mut_doc_free(doc);
-        return -ENOMEM;
+        return finish_document(writer, doc, -ENOMEM, p, start);
     }
 
     yyjson_mut_doc_set_root(doc, object);
@@ -286,32 +332,27 @@ static int write_path(struct dio_writer *writer, const struct dio_path_event *ev
         yyjson_mut_obj_add_str(doc, object, "file_type", file_type(path->file_type)) &&
         yyjson_mut_obj_add_strcpy(doc, object, "file_tag", tag);
 
-    int result = -ENOMEM;
-    if (ok) {
-        result = write_document(writer, doc);
-    }
-
-    yyjson_mut_doc_free(doc);
-    return result;
+    return finish_document(writer, doc, ok ? 0 : -ENOMEM, p, start);
 }
 
-int dio_writer_write(struct dio_writer *writer, const union dio_record *record,
-                     const struct dio_resolved_path *path) {
+int dio_writer_write_profile(struct dio_writer *writer, const union dio_record *record,
+                             const struct dio_resolved_path *path, struct dio_profile *p) {
     const struct dio_header *header = &record->header;
     if (header->event_id == DIO_PATH) {
-        return write_path(writer, &record->path, path);
+        return write_path(writer, &record->path, path, p);
     }
+
+    uint64_t start = p ? dio_profile_now() : 0;
 
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (doc == NULL) {
-        return -ENOMEM;
+        return finish_document(writer, doc, -ENOMEM, p, start);
     }
 
     yyjson_mut_val *object = yyjson_mut_obj(doc);
     yyjson_mut_val *args = yyjson_mut_obj(doc);
     if (object == NULL || args == NULL) {
-        yyjson_mut_doc_free(doc);
-        return -ENOMEM;
+        return finish_document(writer, doc, -ENOMEM, p, start);
     }
 
     yyjson_mut_doc_set_root(doc, object);
@@ -399,36 +440,48 @@ int dio_writer_write(struct dio_writer *writer, const union dio_record *record,
                             yyjson_mut_obj_add_strcpy(doc, args, "whence", seek_whence(event->whence, whence, sizeof(whence)));
     }
 
-    if (result == 0) {
-        if (!ok || !yyjson_mut_obj_add_val(doc, object, "args", args)) {
-            result = -ENOMEM;
-        }
-        else {
-            result = write_document(writer, doc);
-        }
+    if (result == 0 && (!ok || !yyjson_mut_obj_add_val(doc, object, "args", args))) {
+        result = -ENOMEM;
     }
+    return finish_document(writer, doc, result, p, start);
+}
 
-    yyjson_mut_doc_free(doc);
-    return result;
+int dio_writer_write(struct dio_writer *writer, const union dio_record *record,
+                     const struct dio_resolved_path *path) {
+    return dio_writer_write_profile(writer, record, path, NULL);
 }
 
 int dio_writer_close(struct dio_writer *writer) {
-    int result = 0;
+    int error = 0;
 
     if (writer->output != NULL) {
-        if (writer->output_failed || fputs("]\n", writer->output) == EOF ||
-            fflush(writer->output) != 0 || ferror(writer->output)) {
-            writer->output_failed = true;
-            result = -1;
+        if (writer->output_failed) {
+            error = EIO;
+        }
+        else if (fputs("]\n", writer->output) == EOF || fflush(writer->output) != 0) {
+            error = errno != 0 ? errno : EIO;
+        }
+        else if (ferror(writer->output)) {
+            error = EIO;
         }
 
         if (writer->output != stdout && fclose(writer->output) != 0) {
+            if (error == 0) {
+                error = errno != 0 ? errno : EIO;
+            }
+        }
+
+        if (error != 0) {
             writer->output_failed = true;
-            result = -1;
         }
 
         writer->output = NULL;
+        pthread_mutex_destroy(&writer->output_mutex);
     }
 
-    return result;
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
 }

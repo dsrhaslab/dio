@@ -5,6 +5,10 @@ tracer:
   discard_errors: false
   discard_directories: false
   show_stats: false
+  profile: false
+  profile_rate: 256
+  workers: 2
+  queue_size: 1024
   duration: 0
   session_name: ""
 output:
