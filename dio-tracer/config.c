@@ -328,8 +328,8 @@ int read_yaml(struct config *cfg, const char *filename) {
 void usage(const char *program) {
     printf("Uso: %s [--config FICHEIRO] [--pid PID[,PID...]] [--tid TID[,TID...]] [opções]\n", program);
     puts("  --config FICHEIRO              configuração YAML\n"
-         "  --pid PID[,PID...]              PIDs a observar\n"
-         "  --tid TID[,TID...]              TIDs têm prioridade sobre PIDs\n"
+         "  --pid PID[,PID...]              PIDs a observar com os grupos filhos criados durante o tracking\n"
+         "  --tid TID[,TID...]              TIDs exatos, sem seguir filhos (prioridade sobre PIDs)\n"
          "  --events LISTA                 open,creat,openat,read,write,close,pread64,pwrite64,readv,writev,fsync,fdatasync,lseek ou all (default: all)\n"
          "  --duration SEGUNDOS            zero não impõe limite de duração\n"
          "  --discard-errors true|false    default: false\n"

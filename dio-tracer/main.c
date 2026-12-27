@@ -32,49 +32,6 @@ int libbpf_log(enum libbpf_print_level level, const char *format, va_list args) 
     return vfprintf(stderr, format, args);
 }
 
-bool targets_alive(const struct config *cfg) {
-    const uint32_t *ids = cfg->pids;
-    unsigned count = cfg->nr_pids;
-    bool filter_tid = cfg->nr_tids > 0;
-
-    if (filter_tid) {
-        ids = cfg->tids;
-        count = cfg->nr_tids;
-    }
-    for (unsigned i = 0; i < count; i++) {
-        char path[64];
-        snprintf(path, sizeof(path), "/proc/%u/status", ids[i]);
-        FILE *status = fopen(path, "r");
-        if (status == NULL) {
-            if (errno != ENOENT && errno != ESRCH) {
-                return true;
-            }
-            continue;
-        }
-
-        char line[256];
-        char state = 0;
-        unsigned threads = 0;
-        while (fgets(line, sizeof(line), status) != NULL) {
-            if (sscanf(line, "State: %c", &state) == 1) {
-                continue;
-            }
-            if (sscanf(line, "Threads: %u", &threads) == 1) {
-                break;
-            }
-        }
-        fclose(status);
-        if (state != 'Z' && state != 'X') {
-            return true;
-        }
-        // a thread principal pode ter terminado e ainda haver outras a correr
-        if (!filter_tid && threads > 1) {
-            return true;
-        }
-    }
-    return false;
-}
-
 uint64_t monotonic_ns(void) {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
@@ -88,11 +45,6 @@ int main(int argc, char **argv) {
     int result = config_read(&cfg, argc, argv);
     if (result != 0) {
         return result < 0 ? 2 : 0;
-    }
-
-    if (!targets_alive(&cfg)) {
-        fprintf(stderr, "Nenhum PID/TID indicado esta ativo\n");
-        return 1;
     }
 
     struct sigaction action = {0};
@@ -135,6 +87,16 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
+    if (dio_loader_attach(skel) != 0) {
+        goto cleanup;
+    }
+    attached = true;
+    result = dio_loader_track(skel, &cfg);
+    if (result < 0) {
+        fprintf(stderr, "Preparar alvos: %s\n", strerror(-result));
+        goto cleanup;
+    }
+
     const char *output = cfg.output[0] == '\0' ? NULL : cfg.output;
     if (dio_writer_open(&writer, output, cfg.session_name) != 0) {
         perror("abrir output");
@@ -148,10 +110,6 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (dio_loader_attach(skel) != 0) {
-        goto cleanup;
-    }
-    attached = true;
     uint64_t start = monotonic_ns();
     if (start == 0) {
         perror("relogio");
@@ -159,6 +117,11 @@ int main(int argc, char **argv) {
     }
     if (cfg.profile) {
         consumer_cpu_start = dio_profile_cpu();
+    }
+    if (__atomic_load_n(&skel->bss->lifecycle_error, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&skel->bss->live_targets, __ATOMIC_ACQUIRE)) {
+        fprintf(stderr, "Tracking indisponivel antes do inicio da captura\n");
+        goto cleanup;
     }
     dio_loader_accept(skel, true);
     capturing = true;
@@ -169,11 +132,12 @@ int main(int argc, char **argv) {
     while (!stopping) {
         bool sampled = cfg.profile && dio_profile_select(&target_sample_state, cfg.profile_rate);
         uint64_t before_check = sampled ? dio_profile_now() : 0;
-        bool alive = targets_alive(&cfg);
+        bool alive = __atomic_load_n(&skel->bss->live_targets, __ATOMIC_ACQUIRE) != 0;
+        unsigned track_error = __atomic_load_n(&skel->bss->lifecycle_error, __ATOMIC_ACQUIRE);
         if (sampled) {
             dio_profile_add(&consumer.profile, DIO_P_TARGET_CHECK, dio_profile_now() - before_check);
         }
-        if (!alive) {
+        if (track_error || !alive) {
             break;
         }
         result = dio_consumer_poll(&consumer, 100);
@@ -201,6 +165,11 @@ cleanup:
     // desliga e le o que ja estava no ring
     if (attached) {
         dio_loader_detach(skel);
+        unsigned track_error = __atomic_load_n(&skel->bss->lifecycle_error, __ATOMIC_ACQUIRE);
+        if (track_error) {
+            fprintf(stderr, "Tracking de alvos incompleto: %s\n", strerror((int)track_error));
+            rc = 1;
+        }
     }
 
     if (consumer.ring != NULL) {

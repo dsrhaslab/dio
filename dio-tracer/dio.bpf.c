@@ -1,5 +1,6 @@
 #include "vmlinux.h"
 #include <asm/unistd_64.h>
+#include <linux/errno.h>
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -16,6 +17,9 @@ const volatile bool skip_errors;
 const volatile bool skip_dirs;
 const volatile bool collect_stats;
 volatile __u32 accepting;
+volatile __u32 tracking;
+volatile __u32 live_targets;
+volatile __u32 lifecycle_error;
 
 // dados observados ao consultar um fd
 struct fd_snapshot {
@@ -64,7 +68,9 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 256); // mesmo limite de alvos da configuracao
+    // inclui grupos criados depois do attach
+    __uint(max_entries, 65536);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
     __type(key, __u32);
     __type(value, unsigned char);
 } trace_pids SEC(".maps");
@@ -959,9 +965,96 @@ int exit_lseek(struct trace_event_raw_sys_exit *ctx) {
     return 0;
 }
 
+static __always_inline void lifecycle_failure(long err) {
+    __sync_val_compare_and_swap(&lifecycle_error, 0, (__u32)-err);
+}
+
+static __always_inline void retire_target(void *map, __u32 id) {
+    long err = bpf_map_delete_elem(map, &id);
+    if (!err)
+        __sync_fetch_and_sub(&live_targets, 1);
+    else if (err != -ENOENT)
+        lifecycle_failure(err);
+}
+
+SEC("raw_tp/sched_process_fork")
+int task_fork(struct bpf_raw_tracepoint_args *ctx) {
+    if (!tracking || filter_tids || !filter_pids)
+        return 0;
+
+    __u32 parent = bpf_get_current_pid_tgid() >> 32;
+    if (!bpf_map_lookup_elem(&trace_pids, &parent))
+        return 0;
+
+    struct task_struct *child = (void *)ctx->args[1];
+    __u32 group = 0;
+    long err = BPF_CORE_READ_INTO(&group, child, tgid);
+    if (err) {
+        lifecycle_failure(err);
+        return 0;
+    }
+    if (group == parent)
+        return 0; // a nova thread ja pertence a um grupo seguido
+
+    unsigned char yes = 1;
+    err = bpf_map_update_elem(&trace_pids, &group, &yes, BPF_NOEXIST);
+    if (!err)
+        __sync_fetch_and_add(&live_targets, 1);
+    else if (err != -EEXIST)
+        lifecycle_failure(err);
+    return 0;
+}
+
+// Ao fazer exec numa thread secundaria, o TID antigo deixa de existir.
+SEC("raw_tp/sched_process_exec")
+int task_exec(struct bpf_raw_tracepoint_args *ctx) {
+    if (tracking && filter_tids) {
+        __u32 old_tid = ctx->args[1];
+        __u32 new_tid = bpf_get_current_pid_tgid();
+        if (old_tid != new_tid)
+            retire_target(&trace_tids, old_tid);
+    }
+    return 0;
+}
+
+// Os kernels mais antigos tinham o mesmo tracepoint sem o campo group_dead.
+struct trace_event_raw_sched_process_exit___dio {
+    bool group_dead;
+} __attribute__((preserve_access_index));
+
+static __always_inline void track_exit(void *ctx, __u64 pid_tid) {
+    if (!tracking)
+        return;
+    if (filter_tids) {
+        retire_target(&trace_tids, (__u32)pid_tid);
+        return;
+    }
+
+    __u32 group = pid_tid >> 32;
+    if (!filter_pids || !bpf_map_lookup_elem(&trace_pids, &group))
+        return;
+    struct trace_event_raw_sched_process_exit___dio *exit = ctx;
+    bool last = false;
+    long err;
+    if (bpf_core_field_exists(exit->group_dead)) {
+        err = BPF_CORE_READ_INTO(&last, exit, group_dead);
+    } else {
+        // do_exit ja decrementou o numero de threads vivas deste grupo.
+        int live = -1;
+        struct task_struct *task = (void *)bpf_get_current_task();
+        err = BPF_CORE_READ_INTO(&live, task, signal, live.counter);
+        last = live == 0;
+    }
+    if (err)
+        lifecycle_failure(err);
+    else if (last)
+        retire_target(&trace_pids, group);
+}
+
 SEC("tracepoint/sched/sched_process_exit")
 int thread_exit(void *ctx) {
-    struct dio_key key = { .tid = (__u32)bpf_get_current_pid_tgid() };
+    __u64 pid_tid = bpf_get_current_pid_tgid();
+    struct dio_key key = { .tid = (__u32)pid_tid };
 
     key.event_id = DIO_OPEN;
     abandon_pending(&entry_syscall_args, &key);
@@ -1001,6 +1094,7 @@ int thread_exit(void *ctx) {
 
     key.event_id = DIO_LSEEK;
     abandon_pending(&entry_seek_args, &key);
+    track_exit(ctx, pid_tid);
     return 0;
 }
 

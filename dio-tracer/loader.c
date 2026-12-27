@@ -2,18 +2,7 @@
 #include "config.h"
 #include "dio.skel.h"
 
-#include <bpf/bpf.h>
 #include <stdio.h>
-
-static int add_targets(int map_fd, const uint32_t *ids, unsigned count) {
-    unsigned char yes = 1;
-    for (unsigned i = 0; i < count; i++) {
-        if (bpf_map_update_elem(map_fd, &ids[i], &yes, BPF_ANY) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
 
 struct dio_bpf *dio_loader_open(const struct config *cfg) {
     // escolhe os filtros e os programas antes de carregar
@@ -57,12 +46,6 @@ struct dio_bpf *dio_loader_open(const struct config *cfg) {
 
     if (dio_bpf__load(skel) != 0) {
         fprintf(stderr, "Falha ao carregar o BPF\n");
-        goto failed;
-    }
-
-    if (add_targets(bpf_map__fd(skel->maps.trace_pids), cfg->pids, cfg->nr_pids) != 0 ||
-        add_targets(bpf_map__fd(skel->maps.trace_tids), cfg->tids, cfg->nr_tids) != 0) {
-        perror("filtros PID/TID");
         goto failed;
     }
 

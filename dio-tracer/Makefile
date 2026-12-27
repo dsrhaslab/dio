@@ -1,7 +1,7 @@
 .PHONY: all clean
 .DELETE_ON_ERROR:
 
-SOURCES = main.c config.c loader.c consumer.c workers.c decoder.c filepaths.c writer.c stats.c profile.c
+SOURCES = main.c config.c loader.c targets.c consumer.c workers.c decoder.c filepaths.c writer.c stats.c profile.c
 HEADERS = $(wildcard include/*.h)
 
 all: build/dio
